@@ -816,6 +816,9 @@ static void pica_draw(int indexed) {                       /* 0 = lineal, 1 = co
     if (use_gl) { if (!gl_begin(&t)) return; tri = gl_triangle; }
 #endif
     u32 have = 0, strip = 0;
+#ifdef PICA_GL
+    double t_start = use_gl ? gl_ms() : 0;
+#endif
     for (u32 i = 0; i < count && !kexit; i++) {
         u32 idx = i + pica.r[0x22A];
         if (indexed == 1) {
@@ -841,7 +844,7 @@ static void pica_draw(int indexed) {                       /* 0 = lineal, 1 = co
         }
     }
 #ifdef PICA_GL
-    if (use_gl) gl_send();
+    if (use_gl) { gl_send(); gl.t_vert += gl_ms() - t_start; }
 #endif
 }
 

@@ -66,7 +66,11 @@ static struct {
     float v[GL_MAX_VERTS][GL_VF];
     int n;
     u32 linear[1024 * 1024];
+    int plain;                                    /* PICA_GL=2: shader minimo, para medir cuanto cuesta el de verdad */
+    double t_vert, t_gpu, t_tile;                 /* desglose acumulado, en ms */
+    u32 lists;
 } gl;
+static double gl_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1e6; }
 
 static void gl_stop(void) { if (gl.dpy && gl.terminate) gl.terminate(gl.dpy); }
 
@@ -75,6 +79,7 @@ static int gl_start(void) {
     gl.state = -1;
     const char *want = getenv("PICA_GL");
     if (want && want[0] == '0') return 0;
+    gl.plain = want && want[0] == '2';
     void *egl = dlopen("libEGL.so.1", RTLD_NOW | RTLD_GLOBAL), *es = dlopen("libGLESv2.so.2", RTLD_NOW | RTLD_GLOBAL);
     if (!egl || !es) { printf("GPU GL: no puedo cargar EGL/GLES; sigo por software\n"); return 0; }
     void *(*getDisplay)(void *) = (void *(*)(void *))dlsym(egl, "eglGetDisplay");
@@ -162,10 +167,13 @@ static void gl_retile(GlTarget *t, int to_guest) {
 static void gl_readback(GlTarget *t) {
     if (!t->dirty) return;
     glBindFramebuffer(0x8D40, t->fbo);
-    glReadPixels(0, 0, (int)t->w, (int)t->h, 0x1908, 0x1401, gl.linear);
+    double t0 = gl_ms();
+    glReadPixels(0, 0, (int)t->w, (int)t->h, 0x1908, 0x1401, gl.linear);          /* espera a que la GPU termine */
+    double t1 = gl_ms();
     gl_retile(t, 1);
     memcpy(t->shadow, t->guest, (size_t)t->w * t->h * (u32)gsp_bpp(t->cfmt));
     t->dirty = 0;
+    gl.t_gpu += t1 - t0; gl.t_tile += gl_ms() - t1;
 }
 /* fin de una lista de ordenes: todo lo dibujado pasa a la memoria del guest */
 static void gl_flush_list(void) {
@@ -174,6 +182,12 @@ static void gl_flush_list(void) {
     gl.cur = -1;
     unsigned e = glGetError();
     if (e) pica_fail("error de OpenGL", e);
+    if (++gl.lists == 300) {
+        printf("GPU GL tiempos por lista: vertices %.2f ms, espera GPU %.2f ms, copia a memoria %.2f ms%s\n",
+               gl.t_vert / 300, gl.t_gpu / 300, gl.t_tile / 300, gl.plain ? " (shader minimo)" : "");
+        fflush(stdout);
+        gl.lists = 0; gl.t_vert = gl.t_gpu = gl.t_tile = 0;
+    }
 }
 /* MemoryFill: si toca un bufer de profundidad conocido, se borrara en la GPU */
 static void gl_fill(u32 start, u32 end, u32 val) {
@@ -383,6 +397,11 @@ static const char *gl_proc_lib =
     "  float g0 = n2(xi, yi) * (xf + yf), g1 = n2(xi + 1u, yi) * (xf + yf - 1.0), g2 = n2(xi, yi + 1u) * (xf + yf - 1.0), g3 = n2(xi + 1u, yi + 1u) * (xf + yf - 2.0);\n"
     "  float a = pval(0, xf), b = pval(0, yf); return mix(mix(g0, g1, a), mix(g2, g3, a), b); }\n";
 static void gl_fragment(GlSrc *o) {
+    if (gl.plain) {
+        gl_add(o, "#version 320 es\nprecision mediump float;\nin vec4 vc; in highp vec2 t0; uniform sampler2D s0;\nout vec4 frag;\nvoid main() { frag = %s; }\n",
+               ptex[0].used ? "texture(s0, t0)" : "vc");
+        return;
+    }
     static const char *rgb_op[16] = { "%s.rgb", "255-%s.rgb", "%s.aaa", "255-%s.aaa", "%s.rrr", "255-%s.rrr", "%s.rgb", "%s.rgb",
                                       "%s.ggg", "255-%s.ggg", "%s.rgb", "%s.rgb", "%s.bbb", "255-%s.bbb", "%s.rgb", "%s.rgb" };
     static const char *a_op[8] = { "%s.a", "255-%s.a", "%s.r", "255-%s.r", "%s.g", "255-%s.g", "%s.b", "255-%s.b" };
