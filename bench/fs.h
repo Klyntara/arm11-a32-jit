@@ -49,6 +49,14 @@ static void fs_setup(const char *prog) {
 }
 static void fs_host(const char *p, char *out, size_t n) { snprintf(out, n, "%s%s", fs_root, p); }
 static int fs_is_self(const char *p) { return !strcmp(p, fs_self_v); }
+/* ndspInit exige el firmware del DSP en la SD; como no se ejecuta, si falta se da uno de mentira (ceros) */
+static int fs_is_dspfirm(const char *p) {
+    struct stat st;
+    char h[FS_PATH_MAX * 2];
+    if (strcmp(p, "/3ds/dspfirm.cdc")) return 0;
+    snprintf(h, sizeof h, "%s%s", fs_root, p);
+    return stat(h, &st) != 0;
+}
 
 /* normaliza a "/a/b" (la raiz es ""): resuelve . y .. sin salir nunca de la raiz */
 static int fs_norm(const char *in, char *out) {
@@ -155,6 +163,7 @@ static int fs_stat_path(const char *p, u64 *size) {
         return FN_FILE;
     }
     if (!*p) return FN_DIR;
+    if (fs_is_dspfirm(p)) { if (size) *size = 256; return FN_FILE; }
     int i = fs_overlay ? ov_find(p) : -1;
     if (i >= 0) { if (size) *size = fsov[i].size; return fsov[i].kind; }
     if (!fs_overlay || !ov_hidden(p)) {
@@ -347,7 +356,7 @@ static int fs_new_slot(const char *p) {
 static u32 fs_open(const char *p, u32 flags, int *slot) {
     int kind = fs_stat_path(p, NULL);
     if (kind == FN_DIR) return FSR_WRONGTYPE;
-    if (fs_is_self(p) && (flags & 6u)) return FSR_DENIED;
+    if ((fs_is_self(p) || fs_is_dspfirm(p)) && (flags & 6u)) return FSR_DENIED;
     if (kind == FN_NONE) {
         if (!(flags & 4u)) return FSR_NOTFOUND;
         u32 r = fs_create_file(p, 0);
@@ -357,6 +366,7 @@ static u32 fs_open(const char *p, u32 flags, int *slot) {
     if (s < 0) return FSR_DENIED;
     fsh[s].wr = (flags & 2u) != 0;
     if (fs_is_self(p)) fsh[s].fd = open(fs_self_h, O_RDONLY);
+    else if (fs_is_dspfirm(p)) ;
     else if (!(fs_overlay && ov_find(p) >= 0)) {
         char h[FS_PATH_MAX * 2];
         fs_host(p, h, sizeof h);
@@ -375,6 +385,10 @@ static u32 fs_read(int s, u64 off, u8 *dst, u32 n, u32 *got) {
             *got = left < n ? (u32)left : n;
             memcpy(dst, fsov[i].data + off, *got);
         }
+        return FSR_OK;
+    }
+    if (fs_is_dspfirm(fsh[s].path)) {
+        if (off < 256) { *got = 256 - (u32)off < n ? 256 - (u32)off : n; memset(dst, 0, *got); }
         return FSR_OK;
     }
     if (fsh[s].fd < 0) return FSR_NOTFOUND;

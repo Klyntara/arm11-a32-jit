@@ -89,6 +89,37 @@ static void touch_at(int x, int y, int *tx, int *ty) {
     *ty = y < 0 ? 0 : y > 239 ? 239 : y;
 }
 
+/* sonido: el emulador envia bloques PCM16 estereo a 32728 Hz por UDP (bench/dsp.h) */
+#define AUDIO_PORT 38531
+#define AUDIO_RATE 32728
+static SDL_AudioDeviceID au_dev;
+static int au_sock = -1;
+
+static void audio_open(void) {
+    if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) { fprintf(stderr, "audio: %s\n", SDL_GetError()); return; }
+    SDL_AudioSpec want;
+    memset(&want, 0, sizeof want);
+    want.freq = AUDIO_RATE; want.format = AUDIO_S16LSB; want.channels = 2; want.samples = 1024;
+    au_dev = SDL_OpenAudioDevice(NULL, 0, &want, NULL, 0);
+    if (!au_dev) { fprintf(stderr, "audio: %s\n", SDL_GetError()); return; }
+    au_sock = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET; a.sin_port = htons(AUDIO_PORT); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (au_sock < 0 || bind(au_sock, (struct sockaddr *)&a, sizeof a) != 0) { fprintf(stderr, "audio: no puedo abrir el puerto\n"); return; }
+    SDL_PauseAudioDevice(au_dev, 0);
+}
+static void audio_pump(void) {
+    static unsigned char buf[8192];
+    if (au_sock < 0) return;
+    for (;;) {
+        ssize_t n = recv(au_sock, buf, sizeof buf, MSG_DONTWAIT);
+        if (n <= 0) break;
+        if (SDL_GetQueuedAudioSize(au_dev) < AUDIO_RATE * 4 / 8)          /* como mucho 125 ms de retraso */
+            SDL_QueueAudio(au_dev, buf, (Uint32)n);
+    }
+}
+
 int main(int argc, char **argv) {
     static char def[1024];
     static unsigned char frame[FRAME];
@@ -114,6 +145,7 @@ int main(int argc, char **argv) {
     int sock = socket(AF_INET, SOCK_DGRAM, 0);
     unsigned keys = 0, tapped = 0, unknown = 0;
     int touching = 0, touch_tap = 0, tx = 0, ty = 0;
+    audio_open();
     printf("visor: esperando %s\n", path);
     fflush(stdout);
     while (run) {
@@ -135,6 +167,7 @@ int main(int argc, char **argv) {
             if (e.type == SDL_MOUSEMOTION && touching) touch_at(e.motion.x, e.motion.y, &tx, &ty);
             if (e.type == SDL_MOUSEBUTTONUP && e.button.button == SDL_BUTTON_LEFT) touching = 0;
         }
+        audio_pump();
         send_input(sock, keys | tapped, touching || touch_tap, tx, ty, !run, unknown);
         tapped = 0; touch_tap = 0;
         if (!fb) fb = open_fb(path);

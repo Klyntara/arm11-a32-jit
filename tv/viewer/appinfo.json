@@ -1,6 +1,6 @@
 {
   "id": "com.india.arm11view",
-  "version": "0.1.3",
+  "version": "0.2.0",
   "vendor": "india",
   "type": "native",
   "main": "viewer",

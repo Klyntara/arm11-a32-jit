@@ -3404,7 +3404,7 @@ static void vid_start(void) {
     clock_gettime(CLOCK_MONOTONIC, &vid_t);
 }
 /* La emulacion solo copia los framebuffers en crudo; otro hilo los convierte y publica */
-static struct { u8 px[2][400 * 240 * 4]; u32 fmt[2]; int n[2]; } snap;
+static struct { u8 px[2][800 * 240 * 4]; u32 fmt[2]; int n[2], wide[2]; } snap;
 static pthread_mutex_t vmx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t vcv = PTHREAD_COND_INITIALIZER;
 static int vpending;
@@ -3414,7 +3414,12 @@ static void vid_convert(u8 *dst, int s, u32 width, u32 left, u32 top) {
     for (u32 y = 0; y < 240; y++) {
         u8 *d = dst + ((top + y) * VID_W + left) * 3;
         for (u32 x = 0; x < width; x++, d += 3) {
-            if (n) px_bgr(snap.fmt[s], snap.px[s] + (x * 240u + 239u - y) * n, d);
+            if (n && snap.wide[s]) {                           /* 800 columnas: se promedian de dos en dos */
+                u8 a[3], b[3];
+                px_bgr(snap.fmt[s], snap.px[s] + (2u * x * 240u + 239u - y) * n, a);
+                px_bgr(snap.fmt[s], snap.px[s] + ((2u * x + 1u) * 240u + 239u - y) * n, b);
+                for (int k = 0; k < 3; k++) d[k] = (u8)((a[k] + b[k] + 1) / 2);
+            } else if (n) px_bgr(snap.fmt[s], snap.px[s] + (x * 240u + 239u - y) * n, d);
             else d[0] = d[1] = d[2] = 0;
         }
     }
@@ -3442,6 +3447,9 @@ static void vid_snapshot(int s, u32 width) {
     u32 n = (u32)gsp_bpp(gsp.scr[s].fmt);
     snap.fmt[s] = gsp.scr[s].fmt;
     snap.n[s] = gsp.scr[s].fb ? (int)n : 0;
+    /* pantalla superior ancha (gfxSetWide): libctru no marca ni 2D (bit 6) ni 3D (bit 5) */
+    snap.wide[s] = s == 0 && !(gsp.scr[s].fmt & 0x60u);
+    if (snap.wide[s]) width = 800;
     for (u32 x = 0; x < width && snap.n[s]; x++) {          /* columnas seguidas, sin el relleno del stride */
         u8 *src = k_xl(gsp.scr[s].fb + x * gsp.scr[s].stride, 240u * n, 0);
         if (src) memcpy(snap.px[s] + x * 240u * n, src, 240u * n);
@@ -3537,8 +3545,13 @@ static void in_poll(HidState *st) {
 }
 
 /* elige el hilo siguiente; si no hay ninguno listo avanza el tiempo virtual hasta el primer plazo */
+static int g32(u32 a, u32 *v);
+static void p32(u32 a, u32 v);
+static u32 knew(int type, int reset);
+#include "dsp.h"
 static void k_schedule(void) {
     while (gsp.on && !kexit && gsp.next <= ktick) gsp_vblank();
+    while (dsp.on && !kexit && dsp.next <= ktick) dsp_frame();
     k_expire();
     for (;;) {
         int b = k_pick();
@@ -3549,9 +3562,11 @@ static void k_schedule(void) {
         int alive = 0;
         for (int i = 0; i < K_MAXOBJ; i++) if (kobj[i].type == O_THREAD && kobj[i].tstate != T_DEAD) alive = 1;
         if (!alive) { kexit = 1; return; }
-        if (gsp.on && (!any || gsp.next < mn)) {              /* nadie listo: avanzar hasta el proximo VBlank */
-            if (gsp.next > ktick) ktick = gsp.next;
-            gsp_vblank();
+        int au_first = dsp.on && (!gsp.on || dsp.next < gsp.next);
+        u64 hw = au_first ? dsp.next : gsp.next;
+        if ((gsp.on || dsp.on) && (!any || hw < mn)) {        /* nadie listo: avanzar hasta el proximo VBlank o trama de audio */
+            if (hw > ktick) ktick = hw;
+            if (au_first) dsp_frame(); else gsp_vblank();
             if (kexit) return;
         } else {
             if (!any) { kerr("interbloqueo: todos los hilos esperan sin plazo"); kexit = 1; return; }
@@ -3561,7 +3576,7 @@ static void k_schedule(void) {
     }
 }
 
-enum { SV_SRV = 1, SV_APT, SV_HID, SV_FS, SV_PTM, SV_GSP, SV_OTHER, SV_FILE, SV_DIR };
+enum { SV_SRV = 1, SV_APT, SV_HID, SV_FS, SV_PTM, SV_GSP, SV_OTHER, SV_FILE, SV_DIR, SV_DSP };
 static void fs_close_slot(int s);
 static void k_free_obj(int i) {
     if (kobj[i].type == O_SESSION && (kobj[i].reset == SV_FILE || kobj[i].reset == SV_DIR) && kobj[i].count) fs_close_slot((int)kobj[i].count - 1);
@@ -3655,7 +3670,8 @@ static void k_ipc(int svc_id, u32 cb) {
         if (hdr == 0x00050100u) {                                                           /* GetServiceHandle */
             char nm[9] = { 0 };
             memcpy(nm, w, 8);
-            int id = !strncmp(nm, "APT:", 4) ? SV_APT : !strcmp(nm, "hid:USER") || !strcmp(nm, "hid:SPVR") ? SV_HID : !strncmp(nm, "fs:", 3) ? SV_FS : !strncmp(nm, "ptm:", 4) ? SV_PTM : !strcmp(nm, "gsp::Gpu") ? SV_GSP : SV_OTHER;
+            int id = !strncmp(nm, "APT:", 4) ? SV_APT : !strcmp(nm, "hid:USER") || !strcmp(nm, "hid:SPVR") ? SV_HID : !strncmp(nm, "fs:", 3) ? SV_FS : !strncmp(nm, "ptm:", 4) ? SV_PTM : !strcmp(nm, "gsp::Gpu") ? SV_GSP : !strcmp(nm, "dsp::DSP") ? SV_DSP : SV_OTHER;
+            if (id == SV_OTHER && !strncmp(nm, "cfg:", 4)) { p32(cb, 0x00050040u); p32(cb + 4, 0xD8E06406u); return; }   /* sin cfg: libctru usa sus valores */
             if (k_trace) fprintf(stderr, "  srv: GetServiceHandle(%s)\n", nm);
             if (id == SV_OTHER) { char m[64]; snprintf(m, sizeof m, "servicio sin implementar: %s", nm); kerr(m); return; }
             REPLY(0x00050042u); p32(cb + 8, 0); p32(cb + 12, knew(O_SESSION, id));
@@ -3727,12 +3743,13 @@ static void k_ipc(int svc_id, u32 cb) {
         if (hdr == 0x00110000u || hdr == 0x00120000u) { REPLY((hdr & 0xFFFF0000u) | 0x40u); return; }
     }
     if (svc_id == SV_FS && fs_user_ipc(hdr, cb)) return;
+    if (svc_id == SV_DSP && dsp_ipc(hdr, cb)) return;
     if ((svc_id == SV_FILE || svc_id == SV_DIR) && k_slot >= 0 && (svc_id == SV_FILE ? fs_file_ipc : fs_dir_ipc)(k_slot, hdr, cb)) return;
 #undef REPLY
     {
-        static const char *nm[] = { "?", "srv:", "APT", "hid", "fs", "ptm", "gsp", "?", "archivo", "directorio" };
+        static const char *nm[] = { "?", "srv:", "APT", "hid", "fs", "ptm", "gsp", "?", "archivo", "directorio", "dsp" };
         char m[96];
-        snprintf(m, sizeof m, "orden IPC sin implementar: %s 0x%08x", nm[svc_id > SV_DIR ? 0 : svc_id], hdr);
+        snprintf(m, sizeof m, "orden IPC sin implementar: %s 0x%08x", nm[svc_id > SV_DSP ? 0 : svc_id], hdr);
         kerr(m);
     }
 }
@@ -3998,7 +4015,7 @@ static void k_reset(void) {
     memset(kobj, 0, sizeof kobj);
     memset(kslot_used, 0, sizeof kslot_used);
     kcur = 0; kexit = 0; kfail = 0; ktick = 0; kseq = 0; kwseq = 0; knext_tid = 1; ksvc_n = 0; kunk_n = 0;
-    klog_n = 0; kmsg[0] = 0; fs_reset(); klin_commit = 0; kapt_param = 0; pica_reset(); memset(&gsp, 0, sizeof gsp); gsp.event = -1; memset(&hidm, 0, sizeof hidm); hidm.ev[0] = hidm.ev[1] = -1; kmap_hi = MAP_BASE; kapt_resume = -1; k_trace = getenv("KTRACE") != NULL;
+    klog_n = 0; kmsg[0] = 0; dsp_reset(); fs_reset(); klin_commit = 0; kapt_param = 0; pica_reset(); memset(&gsp, 0, sizeof gsp); gsp.event = -1; memset(&hidm, 0, sizeof hidm); hidm.ev[0] = hidm.ev[1] = -1; kmap_hi = MAP_BASE; kapt_resume = -1; k_trace = getenv("KTRACE") != NULL;
     kheap_lo = GRAM_T; kheap_hi = GRAM_T + g_ram_sz - K_RESERVED; kheap_commit = 0;
     ktls_base = GRAM_T + g_ram_sz - K_RESERVED;
 }
@@ -4167,6 +4184,7 @@ static int run_3dsx_case(const char *label, const char *path) {
     k_reset();
     k_start_main(g3_entry);
     memset(&rm, 0, sizeof rm);
+    dsp_to_host = 0;                                          /* el sonido solo lo da el traductor */
     rbad = k_run(0);
     g_cw_lo = g_cw_hi = 0;
     rlog_n = klog_n;
@@ -4191,7 +4209,10 @@ static int run_3dsx_case(const char *label, const char *path) {
     if (vid_wanted) vid_start();
     unsigned alarm_old = g_alarm;
     if (live) { g_alarm = 0; in_open(); }
+    dsp_to_host = 1;
+    au_open(live);
     int sbad = k_run(1);
+    au_close();
     vid_stop();
     g_alarm = alarm_old;
     if (live) printf("entrada: %u paquetes del visor\n", in.packets);
