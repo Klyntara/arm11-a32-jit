@@ -28,3 +28,11 @@ Límites que aparecerán con homebrew grande: región de código de 1 MB y 8 MB 
 - La pantalla ancha (800) se reduce a 400 promediando columnas.
 
 Probado con `audio/streaming` de 3ds-examples en x86 y qemu-arm: nota de 392 Hz y referencia igual que el traductor. ADPCM y PCM8 sin probar.
+
+## sistema 04: fuente del sistema (APT GetSharedFont)
+
+- `composite_scene` (y cualquier texto con citro2d) paraba con «lectura fuera de rango»: `APT GetSharedFont` se contestaba vacío y libctru leía un puntero basura.
+- La fuente de la 3DS es de Nintendo y no se incluye. `bench/sysfont.h` construye una CFNT sustituta (fuente 8x8 de libctru, licencia zlib, ampliada a 16x30): ASCII y los acentos latinos de CP437. No hay glifos japoneses ni símbolos de botones, y las métricas no son las de la consola (monoespaciada).
+- Vive en 128 KB añadidos al final de la memoria lineal; `ControlMemory` sigue repartiendo los mismos 6 MB.
+
+- El intérprete de referencia ahora aplica `FPSCR.FZ` y `FPSCR.DN`. No lo hacía y la pasada «nativo» de programas citro3d daba «la RAM difiere» aunque el traductor (que usa la CPU real) estaba bien.

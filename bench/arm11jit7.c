@@ -300,6 +300,19 @@ static u32 sat_to_int(double r, int uns) {
     return (u32)(s32)r;
 }
 
+/* FPSCR.FZ (bit 24): los denormales, de entrada y de resultado, son cero con su signo. FPSCR.DN (bit 25): todo NaN
+ * resultante es el NaN por defecto. libctru/newlib activan ambos; la CPU real los aplica sola en el traductor. */
+static inline float fz_s(const Cpu *s, float v) { return (s->fpscr & (1u << 24)) && fpclassify(v) == FP_SUBNORMAL ? copysignf(0.0f, v) : v; }
+static inline double fz_d(const Cpu *s, double v) { return (s->fpscr & (1u << 24)) && fpclassify(v) == FP_SUBNORMAL ? copysign(0.0, v) : v; }
+static inline void fres(Cpu *s, u32 i, float v) {
+    if (v != v && (s->fpscr & (1u << 25))) { s->S[i] = 0x7FC00000u; return; }
+    fset(s, i, fz_s(s, v));
+}
+static inline void dres(Cpu *s, u32 i, double v) {
+    if (v != v && (s->fpscr & (1u << 25))) { s->S[2 * i] = 0; s->S[2 * i + 1] = 0x7FF80000u; return; }
+    dset(s, i, fz_d(s, v));
+}
+
 static void i_vfp(Cpu *s, u32 w, u32 pc) {
     u32 *R = s->R;
     if ((w & 0x0FE00F7Fu) == 0x0E000A10u) {                                   /* VMOV Rt <-> Sn */
@@ -365,8 +378,8 @@ static void i_vfp(Cpu *s, u32 w, u32 pc) {
         if (pqr == 5 || pqr == 6) ifail("VFP no soportado", pc, w);
         if (sz) {
             if (Dd || Nb || Mb) ifail("registro D>15", pc, w);
-            double a = dget(s, vn), b = dget(s, vm), d = dget(s, vd), res;
-            volatile double t = a * b;
+            double a = fz_d(s, dget(s, vn)), b = fz_d(s, dget(s, vm)), d = fz_d(s, dget(s, vd)), res;
+            volatile double t = fz_d(s, a * b);
             switch (pqr) {
             case 0: res = sb ? d - t : d + t; break;
             case 1: res = sb ? -d - t : -d + t; break;
@@ -374,10 +387,10 @@ static void i_vfp(Cpu *s, u32 w, u32 pc) {
             case 3: res = sb ? a - b : a + b; break;
             default: res = a / b; break;
             }
-            dset(s, vd, res);
+            dres(s, vd, res);
         } else {
-            float a = fget(s, sn), b = fget(s, sm), d = fget(s, sd), res;
-            volatile float t = a * b;
+            float a = fz_s(s, fget(s, sn)), b = fz_s(s, fget(s, sm)), d = fz_s(s, fget(s, sd)), res;
+            volatile float t = fz_s(s, a * b);
             switch (pqr) {
             case 0: res = sb ? d - t : d + t; break;
             case 1: res = sb ? -d - t : -d + t; break;
@@ -385,7 +398,7 @@ static void i_vfp(Cpu *s, u32 w, u32 pc) {
             case 3: res = sb ? a - b : a + b; break;
             default: res = a / b; break;
             }
-            fset(s, sd, res);
+            fres(s, sd, res);
         }
         return;
     }
@@ -395,11 +408,11 @@ static void i_vfp(Cpu *s, u32 w, u32 pc) {
         u32 op = (vn << 1) | Nb;
         if (sz) {
             if (Dd || Mb) ifail("registro D>15", pc, w);
-            double m = dget(s, vm), res = op == 0 ? m : op == 1 ? fabs(m) : op == 2 ? -m : sqrt(m);
-            dset(s, vd, res);
+            double m = dget(s, vm), res = op == 0 ? m : op == 1 ? fabs(m) : op == 2 ? -m : sqrt(fz_d(s, m));
+            if (op == 3) dres(s, vd, res); else dset(s, vd, res);
         } else {
-            float m = fget(s, sm), res = op == 0 ? m : op == 1 ? fabsf(m) : op == 2 ? -m : sqrtf(m);
-            fset(s, sd, res);
+            float m = fget(s, sm), res = op == 0 ? m : op == 1 ? fabsf(m) : op == 2 ? -m : sqrtf(fz_s(s, m));
+            if (op == 3) fres(s, sd, res); else fset(s, sd, res);
         }
         return;
     }
@@ -408,16 +421,16 @@ static void i_vfp(Cpu *s, u32 w, u32 pc) {
         double a, b;
         if (sz) {
             if (Dd || Mb) ifail("registro D>15", pc, w);
-            a = dget(s, vd); b = zero ? 0.0 : dget(s, vm);
-        } else { a = fget(s, sd); b = zero ? 0.0 : fget(s, sm); }
+            a = fz_d(s, dget(s, vd)); b = zero ? 0.0 : fz_d(s, dget(s, vm));
+        } else { a = fz_s(s, fget(s, sd)); b = zero ? 0.0 : fz_s(s, fget(s, sm)); }
         u32 f = (a == b) ? 6u : (a < b) ? 8u : (a > b) ? 2u : 3u;
         s->fpscr = (s->fpscr & 0x0FFFFFFFu) | (f << 28);
         return;
     }
     case 7: {                                                                 /* VCVT entre simple y doble */
         if (!Nb) ifail("VFP no soportado", pc, w);
-        if (sz) { if (Mb) ifail("registro D>15", pc, w); fset(s, sd, (float)dget(s, vm)); }       /* doble -> simple */
-        else { if (Dd) ifail("registro D>15", pc, w); dset(s, vd, (double)fget(s, sm)); }     /* simple -> doble */
+        if (sz) { if (Mb) ifail("registro D>15", pc, w); fres(s, sd, (float)fz_d(s, dget(s, vm))); }       /* doble -> simple */
+        else { if (Dd) ifail("registro D>15", pc, w); dres(s, vd, (double)fz_s(s, fget(s, sm))); }     /* simple -> doble */
         return;
     }
     case 8: {                                                                 /* entero -> coma flotante */
@@ -429,8 +442,8 @@ static void i_vfp(Cpu *s, u32 w, u32 pc) {
     case 12: case 13: {                                                       /* coma flotante -> entero */
         int uns = (vn == 12);
         double x;
-        if (sz) { if (Mb) ifail("registro D>15", pc, w); x = dget(s, vm); }
-        else x = (double)fget(s, sm);
+        if (sz) { if (Mb) ifail("registro D>15", pc, w); x = fz_d(s, dget(s, vm)); }
+        else x = (double)fz_s(s, fget(s, sm));
         double rr = Nb ? (x < 0 ? -floor(-x) : floor(x)) : nearbyint(x);
         s->S[sd] = sat_to_int(rr, uns);
         return;
@@ -3603,6 +3616,7 @@ static u32 knew(int type, int reset) {
 }
 
 #include "fs.h"
+#include "sysfont.h"
 
 static void k_arbitrate(u32 *R) {
     int cur = kcur, a = hidx(R[0]);
@@ -3705,10 +3719,17 @@ static void k_ipc(int svc_id, u32 cb) {
             if (op == 0x000D) kapt_param = 0;
             return;
         }
+        if (op == 0x0044 && g_lin_sz) {                      /* GetSharedFont: direccion y bloque de memoria compartida */
+            u32 va = LIN_BASE + g_lin_sz - KFONT_SZ;
+            u8 *p = k_xl(va, KFONT_SZ, 1);
+            if (p) sysfont_build(p, va);
+            REPLY(0x00440082u); p32(cb + 8, va); p32(cb + 12, 0); p32(cb + 16, knew(O_MEMBLOCK, 0));
+            return;
+        }
         if (op == 0x004B) { REPLY(0x004B0082u); p32(cb + 8, 0); return; }        /* AppletUtility */
         if (hdr == 0x01020000u) { REPLY(0x01020080u); p32(cb + 8, 0); return; }  /* CheckNew3DS: no */
         if (hdr == 0x01010000u) { REPLY(0x01010080u); p32(cb + 8, 0); return; }
-        if (op == 0x0022 || op == 0x0027 || op == 0x0028 || op == 0x003E || op == 0x0044) { REPLY((op << 16) | 0x40u); return; }   /* cierre de la aplicacion */
+        if (op == 0x0022 || op == 0x0027 || op == 0x0028 || op == 0x003E) { REPLY((op << 16) | 0x40u); return; }   /* cierre de la aplicacion */
         if (op == 0x000B) { REPLY(0x000B0080u); p32(cb + 8, 0); return; }        /* InquireNotification: ninguna */
         if (op == 0x0004 || op == 0x0043) { REPLY((op << 16) | 0x40u); return; }  /* Finalize, NotifyToWait */
     }
@@ -3822,7 +3843,7 @@ static void k_svc(u32 n) {
     case 0x01: {                                              /* ControlMemory: r0 op, r1 addr0, r2 addr1, r3 size */
         u32 op = R[0] & 0xFFFFu, a0 = R[1], size = (R[3] + 0xFFFu) & ~0xFFFu;
         if (R[0] & 0x10000u) {                                /* memoria lineal: reserva creciente en LIN_BASE */
-            if (op == 3 && !a0 && g_lin_sz && size <= g_lin_sz - klin_commit) { R[1] = LIN_BASE + klin_commit; klin_commit += size; k_zero(R[1], size); R[0] = RES_OK; }
+            if (op == 3 && !a0 && g_lin_sz && size <= g_lin_sz - KFONT_SZ - klin_commit) { R[1] = LIN_BASE + klin_commit; klin_commit += size; k_zero(R[1], size); R[0] = RES_OK; }
             else if (op == 1) { R[0] = RES_OK; R[1] = a0; }
             else R[0] = R_NOMEM;
             break;
@@ -4630,7 +4651,7 @@ int main(int argc, char **argv) {
     { u32 x = 0x9E3779B9u; for (u32 i = 0; i < GCODE_SZ; i += 4) { x = x * 1664525u + 1013904223u; memcpy(gcode_mem + i, &x, 4); } }
     memcpy(gcode_base, gcode_mem, GCODE_SZ);
     if (nelf || n3dsx) { m_insn = m_prog = m_fib = m_vfp = m_sys = m_thumb = 0; g_ram_sz = GRAM_SZ; g_alarm = 120; }
-    if (n3dsx) { g_ram_sz = 0x600000u; g_lin_sz = 0x600000u; g_map_sz = 0x100000u; g_cfg_sz = CFG_SZ; g_vram_sz = VRAM_SZ; }   /* un .3dsx real (libctru): heap, memoria lineal y ventana de memoria compartida */
+    if (n3dsx) { g_ram_sz = 0x600000u; g_lin_sz = 0x600000u + KFONT_SZ; g_map_sz = 0x100000u; g_cfg_sz = CFG_SZ; g_vram_sz = VRAM_SZ; }   /* un .3dsx real (libctru): heap, memoria lineal y ventana de memoria compartida */
 
     int bad = 0;
     (void)only_native;
