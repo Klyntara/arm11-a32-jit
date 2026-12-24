@@ -215,3 +215,10 @@ La cuenta de pixeles sale 0 en modo GL. Pendiente en el TV.
 - Faltan: geometry shader (geoshader, loop_subdivision, particles) y cubemap.
 - Fuera de la GPU: composite_scene para con "lectura fuera de rango" (pc=0x18df8, 0x3c4d7f54) y el modo ancho de
   800 pixeles (wide_mode_3d) se ve recortado.
+
+## Fragment shader de la Mali en coma flotante
+
+- gpusprites en el TV: dibujo 24 ms; la espera de la GPU pasaba de 16-27 ms a 2-3 ms con un shader minimo.
+- La combinacion TEV se calcula ahora en mediump y la textura procedural solo consulta lo que se lee.
+  `PICA_GL=3` vuelve a la version entera. En Mesa las imagenes apenas cambian (alli mediump no es de 16 bits).
+  Pendiente de medir en el TV.

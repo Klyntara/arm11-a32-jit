@@ -67,6 +67,7 @@ static struct {
     int n;
     u32 linear[1024 * 1024];
     int plain;                                    /* PICA_GL=2: shader minimo, para medir cuanto cuesta el de verdad */
+    int exact;                                    /* PICA_GL=3: combinacion con enteros, igual que por software (lenta) */
     double t_vert, t_gpu, t_tile;                 /* desglose acumulado, en ms */
     u32 lists;
 } gl;
@@ -80,6 +81,7 @@ static int gl_start(void) {
     const char *want = getenv("PICA_GL");
     if (want && want[0] == '0') return 0;
     gl.plain = want && want[0] == '2';
+    gl.exact = want && want[0] == '3';
     void *egl = dlopen("libEGL.so.1", RTLD_NOW | RTLD_GLOBAL), *es = dlopen("libGLESv2.so.2", RTLD_NOW | RTLD_GLOBAL);
     if (!egl || !es) { printf("GPU GL: no puedo cargar EGL/GLES; sigo por software\n"); return 0; }
     void *(*getDisplay)(void *) = (void *(*)(void *))dlsym(egl, "eglGetDisplay");
@@ -351,6 +353,18 @@ static void gl_lighting(GlSrc *o) {
     gl_add(o, "dif.rgb += ga.rgb;\nlf0 = ivec4(clamp(dif, 0.0, 1.0) * 255.0); lf1 = ivec4(clamp(spc, 0.0, 1.0) * 255.0);\n");
 }
 /* la misma cuenta que proc_sample (pica_proc.h): configuracion escrita en el shader; ruido y fase en uniformes */
+/* alguna etapa activa lee el color (no solo el alfa) de la textura procedural? */
+static int gl_proc_rgb(void) {
+    for (int n = 0; n < pica.nstage; n++) {
+        const u32 *r = &pica.r[tev_base[pica.stage[n]]];
+        for (int j = 0; j < 3; j++) {
+            u32 cop = (r[1] >> (4 * j)) & 15, aop = (r[1] >> (12 + 4 * j)) & 7;
+            if (((r[0] >> (4 * j)) & 15) == 6 && cop != 2 && cop != 3) return 1;
+            if (((r[0] >> (16 + 4 * j)) & 15) == 6 && aop >= 2) return 1;
+        }
+    }
+    return 0;
+}
 static void gl_proc(GlSrc *o) {
     u32 c = pica.r[0xA8], l = pica.r[0xAC], uc = c & 7, vc = (c >> 3) & 7, filter = l & 7;
     u32 width = (l >> 11) & 255, off = pica.r[0xAD] & 255, coord = (pica.r[0x80] >> 8) & 3;
@@ -375,8 +389,10 @@ static void gl_proc(GlSrc *o) {
         gl_add(o, "%s = %s;\n", n, e);
     }
     u32 op = (c >> 6) & 15;
-    gl_add(o, "float idx = max(0.0, %u.0 + pval(1, %s) * %d.0);\n", off, op < 10 ? cm[op] : "0.0", (int)width - 1);
-    if (filter == 1 || filter == 3 || filter == 5)
+    int rgb = gl_proc_rgb() || !((c >> 14) & 1);                 /* sin alfa aparte, el alfa sale del color */
+    if (rgb) gl_add(o, "float idx = max(0.0, %u.0 + pval(1, %s) * %d.0);\n", off, op < 10 ? cm[op] : "0.0", (int)width - 1);
+    if (!rgb) ;
+    else if (filter == 1 || filter == 3 || filter == 5)
         gl_add(o, "int i = int(idx); float fr = idx - float(i);\nivec4 cv = bytes(texelFetch(tl, ivec2(i & 255, 3), 0).r), cd = bytes(texelFetch(tl, ivec2(i & 255, 4), 0).r);\n"
                   "cd -= ivec4(greaterThan(cd, ivec4(127))) * 256;\nx3 = ivec4(clamp(vec4(cv) + fr * vec4(2 * cd), 0.0, 255.0));\n");
     else gl_add(o, "x3 = bytes(texelFetch(tl, ivec2(int(idx + 0.5) & 255, 3), 0).r);\n");
@@ -396,6 +412,67 @@ static const char *gl_proc_lib =
     "  uint xi = uint(x), yi = uint(y); float xf = fract(x), yf = fract(y);\n"
     "  float g0 = n2(xi, yi) * (xf + yf), g1 = n2(xi + 1u, yi) * (xf + yf - 1.0), g2 = n2(xi, yi + 1u) * (xf + yf - 1.0), g3 = n2(xi + 1u, yi + 1u) * (xf + yf - 2.0);\n"
     "  float a = pval(0, xf), b = pval(0, yf); return mix(mix(g0, g1, a), mix(g2, g3, a), b); }\n";
+/* la misma combinacion en coma flotante de 16 bits: puede diferir en una o dos unidades de la version entera */
+static const char *gl_fsrc(u32 src, int stage, char *tmp) {
+    if (src == 0) return "pr";
+    if (src == 1 || src == 2) { sprintf(tmp, "g%u", src - 1); return tmp; }
+    if (src >= 3 && src <= 6) { sprintf(tmp, "y%u", src - 3); return tmp; }
+    if (src == 13) return "fb";
+    if (src == 14) { sprintf(tmp, "kk%d", stage); return tmp; }
+    return "fp";
+}
+static void gl_tev_fast(GlSrc *o) {
+    static const char *rgb_op[16] = { "%s.rgb", "1.0-%s.rgb", "%s.aaa", "1.0-%s.aaa", "%s.rrr", "1.0-%s.rrr", "%s.rgb", "%s.rgb",
+                                      "%s.ggg", "1.0-%s.ggg", "%s.rgb", "%s.rgb", "%s.bbb", "1.0-%s.bbb", "%s.rgb", "%s.rgb" };
+    static const char *a_op[8] = { "%s.a", "1.0-%s.a", "%s.r", "1.0-%s.r", "%s.g", "1.0-%s.g", "%s.b", "1.0-%s.b" };
+    static const char *fn[10] = { "A0", "A0*A1", "A0+A1", "A0+A1-0.50196", "mix(A1,A0,A2)", "A0-A1", "A0", "A0", "A0*A1+A2", "min(A0+A1,1.0)*A2" };
+    gl_add(o, "mediump vec4 pr = clamp(vc, 0.0, 1.0), fp = vec4(0.0), fb = vec4(0.0), fx = vec4(ib) / 255.0;\n");
+    gl_add(o, "mediump vec4 g0 = vec4(lf0) / 255.0, g1 = vec4(lf1) / 255.0, y3 = vec4(x3) / 255.0;\n");
+    for (int u = 0; u < 3; u++)
+        if (ptex[u].used) gl_add(o, "mediump vec4 y%d = texture(s%d, t%d);\n", u, u, u == 2 && (pica.r[0x80] & 0x2000) ? 1 : u);
+        else gl_add(o, "mediump vec4 y%d = vec4(0.0);\n", u);
+    if (!pica.nstage) gl_add(o, "fp = pr;\n");
+    u32 upd = pica.r[0xE0];
+    for (int n = 0; n < pica.nstage; n++) {
+        int i = pica.stage[n];
+        const u32 *r = &pica.r[tev_base[i]];
+        u32 frgb = r[2] & 15, fa = (r[2] >> 16) & 15;
+        u32 need = frgb == 0 ? 1 : (frgb == 4 || frgb == 8 || frgb == 9) ? 3 : 2, aneed = fa == 0 ? 1 : (fa == 4 || fa == 8 || fa == 9) ? 3 : 2;
+        char t[8], e[48];
+        gl_add(o, "mediump vec4 kk%d = vec4(k[%d]) / 255.0;\n{ mediump vec3 A0, A1, A2, c; mediump float B0, B1, B2, d;\n", i, i);
+        for (u32 j = 0; j < 3; j++) {
+            if (j < need) { snprintf(e, sizeof e, rgb_op[(r[1] >> (4 * j)) & 15], gl_fsrc((r[0] >> (4 * j)) & 15, i, t)); gl_add(o, "A%u = %s;\n", j, e); }
+            if (j < aneed) { snprintf(e, sizeof e, a_op[(r[1] >> (12 + 4 * j)) & 7], gl_fsrc((r[0] >> (16 + 4 * j)) & 15, i, t)); gl_add(o, "B%u = %s;\n", j, e); }
+        }
+        gl_add(o, "c = %s;\n", frgb < 10 ? fn[frgb] : "A0");
+        {
+            const char *f = fa < 10 ? fn[fa] : "A0";
+            char af[64];
+            int m = 0;
+            for (; *f && m < 62; f++) af[m++] = *f == 'A' ? 'B' : *f;
+            af[m] = 0;
+            gl_add(o, "d = %s;\n", af);
+        }
+        if (frgb == 6 || frgb == 7) {
+            gl_add(o, "c = vec3(4.0 * dot(A0 - 0.5, A1 - 0.5));\n");
+            if (frgb == 7) gl_add(o, "d = c.r;\n");
+        }
+        u32 sc = r[4] & 3, sa = (r[4] >> 16) & 3;
+        gl_add(o, "fp = clamp(vec4(clamp(c, 0.0, 1.0) * %u.0, clamp(d, 0.0, 1.0) * %u.0), 0.0, 1.0); }\nfb = fx;\n", 1u << (sc < 3 ? sc : 0), 1u << (sa < 3 ? sa : 0));
+        if (i < 4 && ((upd >> (8 + i)) & 1)) gl_add(o, "fx.rgb = fp.rgb;\n");
+        if (i < 4 && ((upd >> (12 + i)) & 1)) gl_add(o, "fx.a = fp.a;\n");
+    }
+    u32 at = pica.r[0x104];
+    if (at & 1) {
+        static const char *cmp[8] = { "false", "true", "pa == ref", "pa != ref", "pa < ref", "pa <= ref", "pa > ref", "pa >= ref" };
+        gl_add(o, "int pa = int(fp.a * 255.0 + 0.5);\nif (!(%s)) discard;\n", cmp[(at >> 4) & 7]);
+    }
+    if ((pica.r[0xE0] & 7) == 5)
+        gl_add(o, "{ float x = (%s) * 128.0, fi = clamp(floor(x), 0.0, 127.0); uint e = texelFetch(tl, ivec2(int(fi), 5), 0).r;\n"
+                  "float f = clamp(float((e >> 13) & 2047u) / 2047.0 + (x - fi) * float(bitfieldExtract(int(e), 0, 13)) / 2047.0, 0.0, 1.0);\n"
+                  "fp.rgb = mix(fogc / 255.0, fp.rgb, f); }\n", ((pica.r[0xE0] >> 16) & 1) ? "1.0 - gl_FragCoord.z" : "gl_FragCoord.z");
+    gl_add(o, "frag = fp;\n}\n");
+}
 static void gl_fragment(GlSrc *o) {
     if (gl.plain) {
         gl_add(o, "#version 320 es\nprecision mediump float;\nin vec4 vc; in highp vec2 t0; uniform sampler2D s0;\nout vec4 frag;\nvoid main() { frag = %s; }\n",
@@ -416,11 +493,12 @@ static void gl_fragment(GlSrc *o) {
               "float luts(int t, float x) { float i = clamp(floor(x * 128.0), -128.0, 127.0); return lutf(t, int(i), x * 128.0 - i); }\n"
               "%s"
               "void main() {\nivec4 x3 = ivec4(0);\nivec4 prim = b8(vc), prev = ivec4(0), bufv = ivec4(0), nxt = ib, lf0 = ivec4(0), lf1 = ivec4(0);\n", gl_proc_lib);
-    for (int u = 0; u < 3; u++)
+    for (int u = 0; u < 3 && (gl.exact || lit.on); u++)            /* la version rapida solo los usa para el relieve */
         if (ptex[u].used) gl_add(o, "ivec4 x%d = b8(texture(s%d, t%d));\n", u, u, u == 2 && (pica.r[0x80] & 0x2000) ? 1 : u);
         else gl_add(o, "ivec4 x%d = ivec4(0);\n", u);
     if (proc_used) gl_proc(o);
     if (lit.on) gl_lighting(o);
+    if (!gl.exact) { gl_tev_fast(o); return; }
     if (!pica.nstage) gl_add(o, "prev = prim;\n");
     u32 upd = pica.r[0xE0];
     for (int n = 0; n < pica.nstage; n++) {
