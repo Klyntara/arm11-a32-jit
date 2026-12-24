@@ -1,0 +1,18 @@
+#!/bin/sh
+# Compila los programas de tests/libctru con devkitARM + libctru y los convierte a .3dsx con 3dsxtool.
+set -eu
+cd "$(dirname "$0")"
+export DEVKITPRO="${DEVKITPRO:-/opt/devkitpro}" DEVKITARM="${DEVKITARM:-/opt/devkitpro/devkitARM}"
+[ -x "$DEVKITARM/bin/arm-none-eabi-gcc" ] || { echo "Falta devkitARM: ejecuta ../../tools/install-devkitpro.sh" >&2; exit 1; }
+DXT=""
+for c in "$DEVKITPRO/tools/bin/3dsxtool" "$DEVKITARM/bin/3dsxtool" "$(command -v 3dsxtool 2>/dev/null || true)"; do [ -n "$c" ] && [ -x "$c" ] && { DXT="$c"; break; }; done
+[ -n "$DXT" ] || { echo "Falta 3dsxtool (paquete 3dstools). Ver tools/build-3dstools.sh" >&2; exit 1; }
+mkdir -p out
+FLAGS="-g -O2 -Wall -mword-relocations -ffunction-sections -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft -I$DEVKITPRO/libctru/include -D__3DS__"
+for t in *.c; do
+  n="${t%.c}"
+  "$DEVKITARM/bin/arm-none-eabi-gcc" $FLAGS -specs=3dsx.specs -o "out/$n.elf" "$t" -L"$DEVKITPRO/libctru/lib" -lctru -lm
+  "$DXT" "out/$n.elf" "out/$n.3dsx"
+  echo "OK  out/$n.3dsx"
+done
+echo "Para ejecutar: cd ../../bench && ./run-3dsx.sh ../tests/libctru/out/hello.3dsx"

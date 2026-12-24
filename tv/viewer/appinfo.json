@@ -1,0 +1,10 @@
+{
+  "id": "com.india.arm11view",
+  "version": "0.1.3",
+  "vendor": "india",
+  "type": "native",
+  "main": "viewer",
+  "title": "3DS visor",
+  "icon": "icon.png",
+  "largeIcon": "icon.png"
+}
