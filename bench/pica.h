@@ -59,7 +59,7 @@ static void f24x4(const u32 d[3], float out[4]) {                /* 4 float24 em
 }
 
 /* ---------------- vertex shader ---------------- */
-typedef struct { float in[16][4], tmp[16][4], out[16][4]; int a[3], cond[2]; u32 steps; } Vsh;
+typedef struct { float in[16][4], tmp[16][4], out[16][4]; int a[3], cond[2]; u32 steps; float scratch[3][4]; } Vsh;
 
 static void vsh_src(const Vsh *s, u32 reg, int idx, u32 neg, u32 swz, float v[4]) {
     static const float zero[4] = { 0, 0, 0, 0 };
@@ -202,6 +202,17 @@ static void vsh_run(Vsh *s) {
     }
 }
 
+#ifdef __arm__
+#include "pica_jit.h"
+#endif
+static void vsh_exec(Vsh *s) {
+#ifdef __arm__
+    VjFn fn = vj_get();
+    if (fn) { fn(s, pica.fu); return; }
+#endif
+    vsh_run(s);
+}
+
 /* ---------------- vertices ---------------- */
 enum { V_X, V_Y, V_Z, V_W, V_QUAT = 4, V_R = 8, V_VIEW = 18, V_U0 = 12, V_U1 = 14, V_U2 = 22, PV_N = 24 };                   /* indices segun la semantica del mapa de salida */
 typedef struct { float v[PV_N]; } PVtx;
@@ -246,7 +257,7 @@ static void pica_vertex(u32 idx, PVtx *o) {
     u64 perm = pica.r[0x2BB] | ((u64)pica.r[0x2BC] << 32);
     u32 nin = (pica.r[0x2B9] & 15) + 1;
     for (u32 i = 0; i < nin; i++) memcpy(s.in[(perm >> (4 * i)) & 15], attr[i], sizeof attr[i]);
-    vsh_run(&s);
+    vsh_exec(&s);
     memset(o, 0, sizeof *o);
     o->v[V_W] = 1;
     for (int i = 0; i < 4; i++) o->v[V_R + i] = 1;
@@ -854,6 +865,10 @@ static void pica_write(u32 reg, u32 val, u32 bytes) {
             }
         }
     }
+#ifdef __arm__
+    else if (reg >= 0x2CC && reg <= 0x2D3) { if (pica.code_at < 512) pica.code[pica.code_at++] = val; vj.dirty = 1; }
+    else if (reg >= 0x2D6 && reg <= 0x2DD) { if (pica.desc_at < 128) pica.desc[pica.desc_at++] = val; vj.dirty = 1; }
+#endif
     else if (reg == 0x2CB) pica.code_at = v & 0xFFF;
     else if (reg >= 0x2CC && reg <= 0x2D3) { if (pica.code_at < 512) pica.code[pica.code_at++] = val; }
     else if (reg == 0x2D5) pica.desc_at = v & 0xFFF;

@@ -198,3 +198,11 @@ La cuenta de pixeles sale 0 en modo GL. Pendiente en el TV.
   tangente y Fresnel implementados pero sin ningun programa que los haya ejercitado.
 - Probado con lenny y fragment_light. Mali simulada (Mesa llvmpipe) frente a software: 55 y 121 pixeles distintos,
   12 en cada caso por mas de 8. Pendiente de probar en el TV.
+
+## Traductor del vertex shader de la PICA200 (`bench/pica_jit.h`)
+
+- lenny (unos 3300 vertices por fotograma) tardaba 15,94 ms de dibujo en el TV, frente a 5 ms de fragment_light (36).
+- El vertex shader se traduce a ARMv7 + NEON; el interprete queda como referencia y para lo no soportado (saltos
+  hacia atras). `PICA_VJIT=0` lo desactiva.
+- `bench/vshfuzz.c`: 60000 shaders aleatorios en qemu-arm, 0 diferencias con el mismo modo de denormales (NEON los
+  redondea a cero). Imagenes identicas en simple_tri, textured_cube, fragment_light y lenny. Falta medir en el TV.
