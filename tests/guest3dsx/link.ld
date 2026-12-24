@@ -2,7 +2,7 @@
 ENTRY(_start)
 SECTIONS {
   . = 0;
-  .text : { *(.text.start) *(.text .text.*) }
+  .text : { KEEP(*(.text.prm)) *(.text.start) *(.text .text.*) }
   . = ALIGN(0x1000);
   .rodata : { *(.rodata .rodata.*) }
   . = ALIGN(0x1000);

@@ -4012,14 +4012,6 @@ static void k_start_main(u32 entry) {
     x->cpu.R[14] = EXIT_PROC_TRAMP;
     x->cpu.R[15] = entry;
     x->cpu.tls = ktls_base;
-    if (g3_argoff) {                                          /* lista de servicios vacia y argv[0] */
-        u8 *p = k_xl(ktls_base + K_ENV_OFF, K_ENV_SZ, 1);
-        if (p) {
-            memset(p, 0, K_ENV_SZ);
-            wrle32(p + 4, 1);
-            snprintf((char *)p + 8, K_ENV_SZ - 8, "sdmc:%s", fs_self_v);
-        }
-    }
     k_ready(t);
     kcur = t;
 }
@@ -4060,6 +4052,14 @@ static int k_run(int jit) {
             cf[0x02] = 58; cf[0x03] = 2;                      /* version del kernel 2.58 */
             wrle32(cf + 0x40, 0x04000000u);                  /* memoria para aplicaciones */
             cf[0x1004] = 1;                                   /* plataforma: CTR */
+        }
+    }
+    if (g3_argoff) {                                          /* lista de servicios vacia y argv[0] */
+        u8 *p = k_xl(ktls_base + K_ENV_OFF, K_ENV_SZ, 1);
+        if (p) {
+            memset(p, 0, K_ENV_SZ);
+            wrle32(p + 4, 1);
+            snprintf((char *)p + 8, K_ENV_SZ - 8, "sdmc:%s", fs_self_v);
         }
     }
     km.set(&kobj[kcur].cpu);

@@ -11,11 +11,13 @@ mkdir -p out
 # datos de prueba del RomFS (100000 bytes; no se guardan en git)
 mkdir -p files_romfs/sub
 python3 -I -c "open('files_romfs/sub/datos.bin','wb').write(bytes((i*7+i//256)&255 for i in range(100000)))"
+python3 -I -c "open('out/vacio.smdh','wb').write(b'SMDH'+bytes(0x36C0-4))"
 FLAGS="-g -O2 -Wall -mword-relocations -ffunction-sections -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft -I$DEVKITPRO/libctru/include -D__3DS__"
 for t in *.c; do
   n="${t%.c}"
   "$DEVKITARM/bin/arm-none-eabi-gcc" $FLAGS -specs=3dsx.specs -o "out/$n.elf" "$t" -L"$DEVKITPRO/libctru/lib" -lctru -lm
-  ROMFS=""; [ -d "${n}_romfs" ] && ROMFS="--romfs=${n}_romfs"            # carpeta <programa>_romfs: RomFS
+  # carpeta <programa>_romfs: RomFS. 3dsxtool falla con --romfs si no hay tambien --smdh: se le da uno vacio
+  ROMFS=""; [ -d "${n}_romfs" ] && ROMFS="--smdh=out/vacio.smdh --romfs=${n}_romfs"
   "$DXT" "out/$n.elf" "out/$n.3dsx" $ROMFS
   echo "OK  out/$n.3dsx"
 done

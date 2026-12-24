@@ -96,4 +96,4 @@ Panda3DS o Tanuki3DS, ambos GPL-3.0), el resultado combinado deberá cumplir esa
 
 ## Licencia
 
-MIT (ver `LICENSE`; pon tu nombre).
+MIT (ver `LICENSE`).
