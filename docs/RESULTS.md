@@ -206,3 +206,12 @@ La cuenta de pixeles sale 0 en modo GL. Pendiente en el TV.
   hacia atras). `PICA_VJIT=0` lo desactiva.
 - `bench/vshfuzz.c`: 60000 shaders aleatorios en qemu-arm, 0 diferencias con el mismo modo de denormales (NEON los
   redondea a cero). Imagenes identicas en simple_tri, textured_cube, fragment_light y lenny. Falta medir en el TV.
+
+## Modo inmediato, textura procedural y niebla (con los 20 ejemplos de graphics/gpu)
+
+- Antes fallaban por GPU: 2d_shapes, gpusprites, stereoscopic_2d, proctex (textura procedural, la usa citro2d),
+  immediate (modo inmediato) y mipmap_fog (niebla). Ahora se ejecutan por software y en la Mali (simulada con Mesa).
+  Sin mipmaps. Pendiente de probar en el TV.
+- Faltan: geometry shader (geoshader, loop_subdivision, particles) y cubemap.
+- Fuera de la GPU: composite_scene para con "lectura fuera de rango" (pc=0x18df8, 0x3c4d7f54) y el modo ancho de
+  800 pixeles (wide_mode_3d) se ve recortado.

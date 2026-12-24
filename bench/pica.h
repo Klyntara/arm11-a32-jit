@@ -17,6 +17,9 @@ static struct {
     float fixed[16][4];
     u32 fix_index, fix_buf[3], fix_n;
     u32 lut[24][256], lut_gen;
+    u32 tlut[6][256], tlut_gen;                /* textura procedural y niebla */
+    float imm[16][4];                          /* modo inmediato: el vertice que se esta formando */
+    u32 imm_attr, imm_n;
     u32 draws, tris, pixels;
     u8 stage[6], nstage;                      /* etapas de combinacion que hay que evaluar en este dibujo */
     u64 us_list, us_fill, us_copy;            /* tiempo real gastado, para saber donde optimizar */
@@ -218,6 +221,7 @@ enum { V_X, V_Y, V_Z, V_W, V_QUAT = 4, V_R = 8, V_VIEW = 18, V_U0 = 12, V_U1 = 1
 typedef struct { float v[PV_N]; } PVtx;
 
 /* lee el vertice numero idx, ejecuta el shader y reparte las salidas segun SH_OUTMAP */
+static void pica_shade(float attr[16][4], PVtx *o);
 static void pica_vertex(u32 idx, PVtx *o) {
     float attr[16][4];
     u32 lo = pica.r[0x201], hi = pica.r[0x202], nattr = (hi >> 28) + 1, fixmask = (hi >> 16) & 0xFFF;
@@ -252,6 +256,9 @@ static void pica_vertex(u32 idx, PVtx *o) {
             }
         }
     }
+    pica_shade(attr, o);
+}
+static void pica_shade(float attr[16][4], PVtx *o) {
     Vsh s;
     memset(&s, 0, sizeof s);
     u64 perm = pica.r[0x2BB] | ((u64)pica.r[0x2BC] << 32);
@@ -459,6 +466,8 @@ static const u16 tev_base[6] = { 0xC0, 0xC8, 0xD0, 0xD8, 0xF0, 0xF8 };
 /* Una etapa que solo repite la anterior no cambia nada. Se descartan si ninguna etapa lee el bufer (fuente 13),
  * que es lo unico que depende de la posicion de cada etapa. nstage 0 significa "sale el color primario". */
 #include "pica_light.h"
+#include "pica_proc.h"
+static int proc_used;
 static void pica_plan(void) {
     int usebuf = 0;
     for (int i = 0; i < 6; i++)
@@ -473,7 +482,7 @@ static void pica_plan(void) {
     const u32 *r = &pica.r[tev_base[0]];
     if (pica.nstage == 1 && !(r[0] & 0x000F000Fu) && !(r[1] & 0x0000700Fu) && !(r[2] & 0x000F000Fu) && !(r[4] & 0x00030003u)) pica.nstage = 0;
 }
-static void pica_combine(const u8 prim[4], const u8 tex[3][4], u8 out[4]) {
+static void pica_combine(const u8 prim[4], const u8 tex[4][4], u8 out[4]) {
     if (!pica.nstage) { memcpy(out, prim, 4); return; }
     u8 prev[4] = { 0, 0, 0, 0 }, buf[4] = { 0, 0, 0, 0 }, next[4];
     u32 init = pica.r[0xFD], upd = pica.r[0xE0];
@@ -485,7 +494,7 @@ static void pica_combine(const u8 prim[4], const u8 tex[3][4], u8 out[4]) {
         for (int k = 0; k < 4; k++) cst[k] = (u8)(r[3] >> (8 * k));
         for (int j = 0; j < 6; j++) {
             u32 src = (r[0] >> (j < 3 ? 4 * j : 16 + 4 * (j - 3))) & 15;
-            const u8 *p = src == 0 ? prim : src == 1 ? frag_light[0] : src == 2 ? frag_light[1] : src >= 3 && src <= 5 ? tex[src - 3] : src == 13 ? buf : src == 14 ? cst : prev;
+            const u8 *p = src == 0 ? prim : src == 1 ? frag_light[0] : src == 2 ? frag_light[1] : src >= 3 && src <= 6 ? tex[src - 3] : src == 13 ? buf : src == 14 ? cst : prev;
             memcpy(in[j], p, 4);
         }
         u32 frgb = r[2] & 15, fa = (r[2] >> 16) & 15;
@@ -554,7 +563,7 @@ static void pica_blend(const u8 s[4], const u8 d[4], u8 o[4]) {
         o[k] = (u8)clamp255(v);
     }
 }
-static void pica_fragment(const Target *t, int x, int y, float z, const u8 prim[4], const u8 tex[3][4]) {
+static void pica_fragment(const Target *t, int x, int y, float z, const u8 prim[4], const u8 tex[4][4]) {
     if (t->smode) {
         int inside = x >= t->sx0 && x <= t->sx1 && y >= t->sy0 && y <= t->sy1;
         if (t->smode == 3 ? !inside : inside) return;
@@ -563,6 +572,7 @@ static void pica_fragment(const Target *t, int x, int y, float z, const u8 prim[
     pica_combine(prim, tex, src);
     u32 at = pica.r[0x104];
     if ((at & 1) && !pica_test((at >> 4) & 7, src[3], (at >> 8) & 255)) return;
+    if ((pica.r[0xE0] & 7) == 5) fog_apply(z, src);
     u32 pos = gx_tiled((u32)x, t->h - 1 - (u32)y, t->w), dm = pica.r[0x107];
     if (t->depth) {
         u8 *p = t->depth + pos * t->dbytes;
@@ -590,7 +600,7 @@ static void pica_fragment(const Target *t, int x, int y, float z, const u8 prim[
 }
 
 /* ---------------- triangulos ---------------- */
-typedef struct { int x, y; float zw, iw, col[4], uv[3][2], quat[4], view[3]; } Scr;           /* x, y en 1/16 de pixel */
+typedef struct { int x, y; float zw, iw, col[4], uv[3][2], uv3[2], quat[4], view[3]; } Scr;           /* x, y en 1/16 de pixel */
 
 static int to_screen(const PVtx *v, Scr *s) {
     float iw = 1.0f / v->v[V_W];
@@ -603,6 +613,7 @@ static int to_screen(const PVtx *v, Scr *s) {
     for (int k = 0; k < 4; k++) s->quat[k] = v->v[V_QUAT + k] * iw;
     for (int k = 0; k < 3; k++) s->view[k] = v->v[V_VIEW + k] * iw;
     static const u8 at[3] = { V_U0, V_U1, V_U2 };
+    { u32 c3 = (pica.r[0x80] >> 8) & 3; for (int k = 0; k < 2; k++) s->uv3[k] = v->v[at[c3 < 3 ? c3 : 0] + k] * iw; }
     for (int u = 0; u < 3; u++) {
         int from = u == 2 && (pica.r[0x80] & 0x2000) ? 1 : u;              /* la unidad 2 puede usar las coordenadas 1 */
         for (int k = 0; k < 2; k++) s->uv[u][k] = v->v[at[from] + k] * iw;
@@ -645,7 +656,7 @@ static void pica_raster(const Target *t, const Scr *a, const Scr *b, const Scr *
     }
     u8 col[4];
     if (flat) for (int k = 0; k < 4; k++) { float v = a->col[k] / a->iw; col[k] = (u8)(v <= 0 ? 0 : v >= 1 ? 255 : (int)(v * 255.0f + 0.5f)); }
-    int need_z = t->depth != NULL;
+    int need_z = t->depth != NULL || (pica.r[0xE0] & 7) == 5;
     /* sin mipmaps no hace falta el nivel de detalle: se elige el filtro de reduccion o de ampliacion por triangulo */
     int linear[3] = { 0, 0, 0 }, textured = ptex[0].used || ptex[1].used || ptex[2].used;
     for (int u = 0; u < 3; u++) {
@@ -654,7 +665,7 @@ static void pica_raster(const Target *t, const Scr *a, const Scr *b, const Scr *
         float texels = fabsf((b->uv[u][0] / b->iw - ax) * (c->uv[u][1] / c->iw - ay) - (b->uv[u][1] / b->iw - ay) * (c->uv[u][0] / c->iw - ax)) * (float)(ptex[u].w * ptex[u].h);
         linear[u] = texels > (float)area / 256.0f ? ptex[u].min_linear : ptex[u].mag_linear;
     }
-    u8 tex[3][4];
+    u8 tex[4][4];
     memset(tex, 0, sizeof tex);
     long long dax = -16LL * (c->y - b->y), day = 16LL * (c->x - b->x);
     long long dbx = -16LL * (a->y - c->y), dby = 16LL * (a->x - c->x);
@@ -668,7 +679,7 @@ static void pica_raster(const Target *t, const Scr *a, const Scr *b, const Scr *
             if (ea + ba < 0 || eb + bb < 0 || ec + bc < 0) { if (seen) break; continue; }
             seen = 1;
             float z = 0;
-            if (need_z || !flat || textured || lit.on) {
+            if (need_z || !flat || textured || lit.on || proc_used) {
                 float la = (float)ea / (float)area, lb = (float)eb / (float)area, lc = (float)ec / (float)area;
                 float iw = la * a->iw + lb * b->iw + lc * c->iw;
                 z = (la * a->zw + lb * b->zw + lc * c->zw) * scale + offs;
@@ -682,6 +693,8 @@ static void pica_raster(const Target *t, const Scr *a, const Scr *b, const Scr *
                     if (ptex[u].used)
                         tex_sample(&ptex[u], (la * a->uv[u][0] + lb * b->uv[u][0] + lc * c->uv[u][0]) / iw,
                                    (la * a->uv[u][1] + lb * b->uv[u][1] + lc * c->uv[u][1]) / iw, linear[u], tex[u]);
+                if (proc_used)
+                    proc_sample((la * a->uv3[0] + lb * b->uv3[0] + lc * c->uv3[0]) / iw, (la * a->uv3[1] + lb * b->uv3[1] + lc * c->uv3[1]) / iw, tex[3]);
                 if (lit.on) {
                     float q[4], vw[3];
                     for (int k = 0; k < 4; k++) q[k] = (la * a->quat[k] + lb * b->quat[k] + lc * c->quat[k]) / iw;
@@ -748,7 +761,8 @@ static int pica_unsupported(void) {
         if (bump && sel < 3 && ((pica.r[0x80] >> sel) & 1)) ptex[sel].used = 1;
     }
     u32 fog = pica.r[0xE0] & 7;
-    if (fog == 5 || fog == 7) { pica_fail("niebla y gas sin implementar", pica.r[0xE0]); return 1; }
+    if (fog == 7) { pica_fail("modo gas sin implementar", pica.r[0xE0]); return 1; }
+    proc_used = 0;
     if (pica.r[0x105] & 1) { pica_fail("stencil sin implementar", pica.r[0x105]); return 1; }
     if (!((pica.r[0x100] >> 8) & 1) && (pica.r[0x102] & 15) != 3) { pica_fail("operacion logica sin implementar", pica.r[0x102]); return 1; }
     for (int i = 0; i < 6; i++) {
@@ -758,7 +772,7 @@ static int pica_unsupported(void) {
             u32 used = f == 0 ? 1 : (f == 4 || f == 8 || f == 9) ? 3 : 2;       /* cuantas entradas lee la funcion */
             if ((u32)(j % 3) >= used) continue;
             u32 x = (src >> (j < 3 ? 4 * j : 16 + 4 * (j - 3))) & 15;
-            if (x == 6) { pica_fail("textura procedural sin implementar", src); return 1; }
+            if (x == 6 && ((pica.r[0x80] >> 10) & 1)) proc_used = 1;
             if (x >= 3 && x <= 5 && ((pica.r[0x80] >> (x - 3)) & 1)) ptex[x - 3].used = 1;
         }
     }
@@ -767,7 +781,9 @@ static int pica_unsupported(void) {
 #ifdef PICA_GL
 #include "pica_gl.h"
 #endif
-static void pica_draw(int indexed) {
+#define IMM_MAX 8192
+static float imm_buf[IMM_MAX][16][4];
+static void pica_draw(int indexed) {                       /* 0 = lineal, 1 = con indices, 2 = modo inmediato */
     if (pica_unsupported()) return;
     Target t;
     memset(&t, 0, sizeof t);
@@ -787,7 +803,7 @@ static void pica_draw(int indexed) {
     t.sx0 = (int)(pica.r[0x66] & 0x3FF); t.sy0 = (int)((pica.r[0x66] >> 16) & 0x3FF);
     t.sx1 = (int)(pica.r[0x67] & 0x3FF); t.sy1 = (int)((pica.r[0x67] >> 16) & 0x3FF);
 
-    u32 count = pica.r[0x228], mode = (pica.r[0x25E] >> 8) & 3;
+    u32 count = indexed == 2 ? pica.imm_n : pica.r[0x228], mode = (pica.r[0x25E] >> 8) & 3;
     if (count > 0x40000u) { pica_fail("demasiados vertices", count); return; }
     for (int u = 0; u < 3; u++) if (ptex[u].used && !tex_load(u)) return;
     pica_plan();
@@ -802,12 +818,13 @@ static void pica_draw(int indexed) {
     u32 have = 0, strip = 0;
     for (u32 i = 0; i < count && !kexit; i++) {
         u32 idx = i + pica.r[0x22A];
-        if (indexed) {
+        if (indexed == 1) {
             const u8 *p = pica_mem(ib + i * (wide ? 2 : 1), wide ? 2 : 1, 0);
             if (!p) { pica_fail("indices fuera de memoria", ib); return; }
             idx = wide ? p[0] | ((u32)p[1] << 8) : p[0];
         }
-        pica_vertex(idx, &cur);
+        if (indexed == 2) pica_shade(imm_buf[i], &cur);
+        else pica_vertex(idx, &cur);
         if (kexit) return;
         if (have < 2) { v[have++] = cur; continue; }
         v[2] = cur;
@@ -829,25 +846,56 @@ static void pica_draw(int indexed) {
 }
 
 /* ---------------- registros y listas de ordenes ---------------- */
+/* los vertices del modo inmediato se acumulan y se dibujan juntos cuando llega cualquier otra orden */
+static void imm_flush(void) {
+    if (!pica.imm_n) return;
+    pica_draw(2);
+    pica.imm_n = 0;
+}
 static void pica_write(u32 reg, u32 val, u32 bytes) {
     if (reg >= PICA_REGS) return;
+    if (pica.imm_n && (reg < 0x233 || reg > 0x235)) imm_flush();
     u32 m = ((bytes & 1) ? 0x000000FFu : 0) | ((bytes & 2) ? 0x0000FF00u : 0) | ((bytes & 4) ? 0x00FF0000u : 0) | ((bytes & 8) ? 0xFF000000u : 0);
     pica.r[reg] = (pica.r[reg] & ~m) | (val & m);
     u32 v = pica.r[reg];
     if (reg == 0x10) pica.irq = 1;
     else if (reg == 0x22E) pica_draw(0);
     else if (reg == 0x22F) pica_draw(1);
-    else if (reg == 0x232) { pica.fix_index = v & 15; pica.fix_n = 0; }
+    else if (reg == 0x232) { pica.fix_index = v & 15; pica.fix_n = 0; pica.imm_attr = 0; }
     else if (reg >= 0x1C8 && reg <= 0x1CF) {                                  /* tablas de iluminacion */
         u32 table = (pica.r[0x1C5] >> 8) & 31, at = pica.r[0x1C5] & 255;
         if (table < 24 && pica.lut[table][at] != val) { pica.lut[table][at] = val; pica.lut_gen++; }
         pica.r[0x1C5] = (pica.r[0x1C5] & ~255u) | ((at + 1) & 255);
     }
+    else if ((reg >= 0xB0 && reg <= 0xB7) || (reg >= 0xE8 && reg <= 0xEF)) {   /* tablas procedurales y de niebla */
+        int table = 5;
+        u32 at, size = 128;
+        if (reg <= 0xB7) {
+            static const signed char map[8] = { 0, -1, 1, 2, 3, 4, -1, -1 };
+            u32 ref = (pica.r[0xAF] >> 8) & 15;
+            table = ref < 8 ? map[ref] : -1;
+            at = pica.r[0xAF] & 255;
+            if (table >= 3) size = 256;
+            pica.r[0xAF] = (pica.r[0xAF] & ~255u) | ((at + 1) & 255);
+        } else {
+            at = pica.r[0xE6] & 0xFFFF;
+            pica.r[0xE6] = (pica.r[0xE6] & ~0xFFFFu) | ((at + 1) & 0xFFFF);
+        }
+        if (table >= 0 && pica.tlut[table][at % size] != val) { pica.tlut[table][at % size] = val; pica.tlut_gen++; }
+    }
     else if (reg >= 0x233 && reg <= 0x235) {
         pica.fix_buf[pica.fix_n++] = val;
         if (pica.fix_n == 3) {
             pica.fix_n = 0;
-            if (pica.fix_index == 15) pica_fail("modo inmediato sin implementar", val);
+            if (pica.fix_index == 15) {
+                u32 need = (pica.r[0x242] & 15) + 1;
+                f24x4(pica.fix_buf, pica.imm[pica.imm_attr++ & 15]);
+                if (pica.imm_attr >= need) {
+                    pica.imm_attr = 0;
+                    if (pica.imm_n >= IMM_MAX) { pica_fail("demasiados vertices en modo inmediato", pica.imm_n); return; }
+                    memcpy(imm_buf[pica.imm_n++], pica.imm, sizeof pica.imm);
+                }
+            }
             else if (pica.fix_index < 12) f24x4(pica.fix_buf, pica.fixed[pica.fix_index++]);
         }
     }
@@ -899,5 +947,6 @@ static void pica_list(u32 vaddr, u32 size) {
             i = 0; n = sz / 4;
         }
     }
+    imm_flush();
     gl_flush_list();
 }

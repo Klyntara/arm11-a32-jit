@@ -21,7 +21,7 @@
     X(void, glGetShaderInfoLog, (unsigned, int, int *, char *)) X(unsigned, glCreateProgram, (void)) X(void, glDeleteProgram, (unsigned)) \
     X(void, glAttachShader, (unsigned, unsigned)) X(void, glLinkProgram, (unsigned)) X(void, glGetProgramiv, (unsigned, unsigned, int *)) \
     X(void, glUseProgram, (unsigned)) X(int, glGetUniformLocation, (unsigned, const char *)) \
-    X(void, glUniform1i, (int, int)) X(void, glUniform4iv, (int, int, const int *)) X(void, glUniform4fv, (int, int, const float *)) \
+    X(void, glUniform1i, (int, int)) X(void, glUniform4iv, (int, int, const int *)) X(void, glUniform4fv, (int, int, const float *)) X(void, glUniform3fv, (int, int, const float *)) \
     X(void, glGenTextures, (int, unsigned *)) X(void, glActiveTexture, (unsigned)) X(void, glBindTexture, (unsigned, unsigned)) \
     X(void, glTexImage2D, (unsigned, int, int, int, int, int, unsigned, unsigned, const void *)) \
     X(void, glTexSubImage2D, (unsigned, int, int, int, int, int, unsigned, unsigned, const void *)) \
@@ -48,9 +48,9 @@ typedef struct {
     int dirty, synced, clear_depth;
     float depth_value;
 } GlTarget;
-#define GL_KEY 56
+#define GL_KEY 60
 #define GL_VF 21                                  /* floats por vertice */
-typedef struct { u32 key[GL_KEY]; unsigned prog; int u_const, u_buf, u_ref, u_light, u_amb; } GlProg;
+typedef struct { u32 key[GL_KEY]; unsigned prog; int u_const, u_buf, u_ref, u_light, u_amb, u_noise, u_fog; } GlProg;
 #define GL_MAX_VERTS 6144
 
 static struct {
@@ -61,8 +61,8 @@ static struct {
     int cur, next_slot;
     GlProg prog[64];
     int nprog;
-    unsigned tex[3], vbo, lut;
-    u32 tex_gen[3], lut_gen;
+    unsigned tex[3], vbo, lut, tlut;
+    u32 tex_gen[3], lut_gen, tlut_gen;
     float v[GL_MAX_VERTS][GL_VF];
     int n;
     u32 linear[1024 * 1024];
@@ -113,6 +113,11 @@ static int gl_start(void) {
     glTexParameteri(0x0DE1, 0x2800, 0x2600); glTexParameteri(0x0DE1, 0x2801, 0x2600);
     glTexImage2D(0x0DE1, 0, 0x8236, 256, 24, 0, 0x8D94, 0x1405, NULL);
     gl.lut_gen = ~0u;
+    glGenTextures(1, &gl.tlut);                             /* tablas procedurales y de niebla */
+    glActiveTexture(0x84C5); glBindTexture(0x0DE1, gl.tlut);
+    glTexParameteri(0x0DE1, 0x2800, 0x2600); glTexParameteri(0x0DE1, 0x2801, 0x2600);
+    glTexImage2D(0x0DE1, 0, 0x8236, 256, 6, 0, 0x8D94, 0x1405, NULL);
+    gl.tlut_gen = ~0u;
     glPixelStorei(0x0D05, 1); glPixelStorei(0x0CF5, 1);
     gl.cur = -1;
     gl.state = 1;
@@ -131,7 +136,7 @@ static void gl_reset(void) {
     }
     gl.cur = -1; gl.n = 0;
     memset(gl.tex_gen, 0, sizeof gl.tex_gen);
-    gl.lut_gen = ~0u;
+    gl.lut_gen = ~0u; gl.tlut_gen = ~0u;
 }
 
 /* memoria del guest (mosaicos, fila 0 arriba) <-> imagen lineal de GL (fila 0 abajo) */
@@ -263,7 +268,7 @@ static const char *gl_source(u32 src, int stage, char *tmp) {
     if (src == 0) return "prim";
     if (src == 1) return "lf0";
     if (src == 2) return "lf1";
-    if (src >= 3 && src <= 5) { sprintf(tmp, "x%u", src - 3); return tmp; }
+    if (src >= 3 && src <= 6) { sprintf(tmp, "x%u", src - 3); return tmp; }
     if (src == 13) return "bufv";
     if (src == 14) { sprintf(tmp, "k[%d]", stage); return tmp; }
     return "prev";
@@ -331,6 +336,52 @@ static void gl_lighting(GlSrc *o) {
     }
     gl_add(o, "dif.rgb += ga.rgb;\nlf0 = ivec4(clamp(dif, 0.0, 1.0) * 255.0); lf1 = ivec4(clamp(spc, 0.0, 1.0) * 255.0);\n");
 }
+/* la misma cuenta que proc_sample (pica_proc.h): configuracion escrita en el shader; ruido y fase en uniformes */
+static void gl_proc(GlSrc *o) {
+    u32 c = pica.r[0xA8], l = pica.r[0xAC], uc = c & 7, vc = (c >> 3) & 7, filter = l & 7;
+    u32 width = (l >> 11) & 255, off = pica.r[0xAD] & 255, coord = (pica.r[0x80] >> 8) & 3;
+    static const char *cl[5] = { "%s > 1.0 ? 0.0 : %s", "min(%s, 1.0)", "fract(%s)", "mod(trunc(%s), 2.0) == 0.0 ? fract(%s) : 1.0 - fract(%s)", "%s <= 0.5 ? 0.0 : 1.0" };
+    static const char *cm[10] = { "u", "u*u", "v", "v*v", "(u+v)*0.5", "(u*u+v*v)*0.5", "min(sqrt(u*u+v*v), 1.0)", "min(u,v)", "max(u,v)", "min(((u+v)*0.5 + sqrt(u*u+v*v))*0.5, 1.0)" };
+    gl_add(o, "{ float u = abs(t%u.x), v = abs(t%u.y);\n", coord < 3 ? coord : 0, coord < 3 ? coord : 0);
+    for (int k = 0; k < 2; k++) {
+        u32 mode = (c >> (16 + 2 * k)) & 3;
+        const char *other = k ? "u" : "v", *name = k ? "vs" : "us";
+        float amount = (k ? vc : uc) == 3 ? 1.0f : 0.5f;
+        if (mode == 1) gl_add(o, "float %s = %.1f * float((int(%s) / 2) %% 2);\n", name, amount, other);
+        else if (mode == 2) gl_add(o, "float %s = %.1f * float(((int(%s) + 1) / 2) %% 2);\n", name, amount, other);
+        else gl_add(o, "float %s = 0.0;\n", name);
+    }
+    if ((c >> 15) & 1) gl_add(o, "float nc = ncoef(u, v); u = abs(u + nc * nz.x); v = abs(v + nc * nz.y);\n");
+    gl_add(o, "u += us; v += vs;\n");
+    for (int k = 0; k < 2; k++) {
+        const char *n = k ? "v" : "u";
+        u32 m = k ? vc : uc;
+        char e[96];
+        snprintf(e, sizeof e, cl[m < 5 ? m : 1], n, n, n);
+        gl_add(o, "%s = %s;\n", n, e);
+    }
+    u32 op = (c >> 6) & 15;
+    gl_add(o, "float idx = max(0.0, %u.0 + pval(1, %s) * %d.0);\n", off, op < 10 ? cm[op] : "0.0", (int)width - 1);
+    if (filter == 1 || filter == 3 || filter == 5)
+        gl_add(o, "int i = int(idx); float fr = idx - float(i);\nivec4 cv = bytes(texelFetch(tl, ivec2(i & 255, 3), 0).r), cd = bytes(texelFetch(tl, ivec2(i & 255, 4), 0).r);\n"
+                  "cd -= ivec4(greaterThan(cd, ivec4(127))) * 256;\nx3 = ivec4(clamp(vec4(cv) + fr * vec4(2 * cd), 0.0, 255.0));\n");
+    else gl_add(o, "x3 = bytes(texelFetch(tl, ivec2(int(idx + 0.5) & 255, 3), 0).r);\n");
+    u32 aop = (c >> 10) & 15;
+    if ((c >> 14) & 1) gl_add(o, "x3.a = int(clamp(pval(2, %s), 0.0, 1.0) * 255.0);\n", aop < 10 ? cm[aop] : "0.0");
+    gl_add(o, "}\n");
+}
+static const char *gl_proc_lib =
+    "uniform highp usampler2D tl; uniform vec4 nz; uniform vec4 nf; uniform vec3 fogc;\n"
+    "ivec4 bytes(uint e) { return ivec4(int(e & 255u), int((e >> 8) & 255u), int((e >> 16) & 255u), int(e >> 24)); }\n"
+    "float pval(int t, float x) { x *= 128.0; int i = int(clamp(x, 0.0, 127.0)); uint e = texelFetch(tl, ivec2(i, t), 0).r;\n"
+    "  return float(e & 4095u) / 4095.0 + (x - float(i)) * float(bitfieldExtract(int(e), 12, 12)) / 4095.0; }\n"
+    "uint n1(uint v) { const uint t[16] = uint[16](0u,4u,10u,8u,4u,9u,7u,12u,5u,15u,13u,14u,11u,15u,2u,11u); return (((v % 9u + 2u) * 3u) & 15u) ^ t[(v / 9u) & 15u]; }\n"
+    "float n2(uint x, uint y) { const uint t[16] = uint[16](10u,2u,15u,8u,0u,7u,4u,5u,5u,13u,2u,6u,13u,9u,3u,14u);\n"
+    "  uint u = n1(x), v = n1(y); v += (u & 3u) == 1u ? 4u : 0u; v ^= (u & 1u) * 6u; v = (v + 10u + u) & 15u; v ^= t[u]; return -1.0 + float(v) * 2.0 / 15.0; }\n"
+    "float ncoef(float u, float v) { float x = 9.0 * nf.x * abs(u + nf.z), y = 9.0 * nf.y * abs(v + nf.w);\n"
+    "  uint xi = uint(x), yi = uint(y); float xf = fract(x), yf = fract(y);\n"
+    "  float g0 = n2(xi, yi) * (xf + yf), g1 = n2(xi + 1u, yi) * (xf + yf - 1.0), g2 = n2(xi, yi + 1u) * (xf + yf - 1.0), g3 = n2(xi + 1u, yi + 1u) * (xf + yf - 2.0);\n"
+    "  float a = pval(0, xf), b = pval(0, yf); return mix(mix(g0, g1, a), mix(g2, g3, a), b); }\n";
 static void gl_fragment(GlSrc *o) {
     static const char *rgb_op[16] = { "%s.rgb", "255-%s.rgb", "%s.aaa", "255-%s.aaa", "%s.rrr", "255-%s.rrr", "%s.rgb", "%s.rgb",
                                       "%s.ggg", "255-%s.ggg", "%s.rgb", "%s.rgb", "%s.bbb", "255-%s.bbb", "%s.rgb", "%s.rgb" };
@@ -344,10 +395,12 @@ static void gl_fragment(GlSrc *o) {
               "  float df = float((e >> 12) & 2047u) / 2047.0; return float(e & 4095u) / 4095.0 + ((e & 8388608u) != 0u ? -df : df) * d; }\n"
               "float lutu(int t, float x) { float i = clamp(floor(x * 256.0), 0.0, 255.0); return lutf(t, int(i), x * 256.0 - i); }\n"
               "float luts(int t, float x) { float i = clamp(floor(x * 128.0), -128.0, 127.0); return lutf(t, int(i), x * 128.0 - i); }\n"
-              "void main() {\nivec4 prim = b8(vc), prev = ivec4(0), bufv = ivec4(0), nxt = ib, lf0 = ivec4(0), lf1 = ivec4(0);\n");
+              "%s"
+              "void main() {\nivec4 x3 = ivec4(0);\nivec4 prim = b8(vc), prev = ivec4(0), bufv = ivec4(0), nxt = ib, lf0 = ivec4(0), lf1 = ivec4(0);\n", gl_proc_lib);
     for (int u = 0; u < 3; u++)
         if (ptex[u].used) gl_add(o, "ivec4 x%d = b8(texture(s%d, t%d));\n", u, u, u == 2 && (pica.r[0x80] & 0x2000) ? 1 : u);
         else gl_add(o, "ivec4 x%d = ivec4(0);\n", u);
+    if (proc_used) gl_proc(o);
     if (lit.on) gl_lighting(o);
     if (!pica.nstage) gl_add(o, "prev = prim;\n");
     u32 upd = pica.r[0xE0];
@@ -387,6 +440,10 @@ static void gl_fragment(GlSrc *o) {
         static const char *cmp[8] = { "false", "true", "prev.a == ref", "prev.a != ref", "prev.a < ref", "prev.a <= ref", "prev.a > ref", "prev.a >= ref" };
         gl_add(o, "if (!(%s)) discard;\n", cmp[(at >> 4) & 7]);
     }
+    if ((pica.r[0xE0] & 7) == 5)                            /* niebla: despues del test alfa, sobre el color */
+        gl_add(o, "{ float x = (%s) * 128.0, fi = clamp(floor(x), 0.0, 127.0); uint e = texelFetch(tl, ivec2(int(fi), 5), 0).r;\n"
+                  "float f = clamp(float((e >> 13) & 2047u) / 2047.0 + (x - fi) * float(bitfieldExtract(int(e), 0, 13)) / 2047.0, 0.0, 1.0);\n"
+                  "prev.rgb = ivec3(f * vec3(prev.rgb) + (1.0 - f) * fogc); }\n", ((pica.r[0xE0] >> 16) & 1) ? "1.0 - gl_FragCoord.z" : "gl_FragCoord.z");
     gl_add(o, "frag = vec4(prev) / 255.0;\n}\n");
 }
 static unsigned gl_shader(unsigned type, const char *src) {
@@ -413,6 +470,10 @@ static GlProg *gl_program(void) {
             key[k++] = r[9]; key[k++] = (r[6] & 0x1FFF1FFFu) ^ ((r[7] & 0x1FFF) << 3);
         }
     }
+    k = 52;
+    if (proc_used) { key[k++] = pica.r[0xA8] | 0x80000000u; key[k++] = pica.r[0xAC]; key[k++] = (pica.r[0xAD] & 255) | (pica.r[0x80] & 0x300); }
+    else k += 3;
+    if ((pica.r[0xE0] & 7) == 5) key[k++] = 1 | (pica.r[0xE0] & 0x10000);
     for (int i = 0; i < gl.nprog; i++) if (!memcmp(gl.prog[i].key, key, sizeof key)) return &gl.prog[i];
     if (gl.nprog == 64) { for (int i = 0; i < 64; i++) glDeleteProgram(gl.prog[i].prog); gl.nprog = 0; }
     static GlSrc src;
@@ -437,6 +498,9 @@ static GlProg *gl_program(void) {
     p->u_light = glGetUniformLocation(p->prog, "L");
     p->u_amb = glGetUniformLocation(p->prog, "ga");
     glUniform1i(glGetUniformLocation(p->prog, "lut"), 4);
+    glUniform1i(glGetUniformLocation(p->prog, "tl"), 5);
+    p->u_noise = glGetUniformLocation(p->prog, "nf");
+    p->u_fog = glGetUniformLocation(p->prog, "fogc");
     gl.nprog++;
     return p;
 }
@@ -507,6 +571,19 @@ static int gl_begin(const Target *t) {
     glUniform4iv(p->u_const, 6, &cst[0][0]);
     glUniform4iv(p->u_buf, 1, buf);
     glUniform1i(p->u_ref, (int)((pica.r[0x104] >> 8) & 255));
+    if (proc_used || (pica.r[0xE0] & 7) == 5) {
+        float nf[4] = { f16v(pica.r[0xAB]), f16v(pica.r[0xAB] >> 16), f16v(pica.r[0xA9] >> 16), f16v(pica.r[0xAA] >> 16) };
+        float nz[4] = { (float)(s16)pica.r[0xA9] / 4095.0f, (float)(s16)pica.r[0xAA] / 4095.0f, 0, 0 };
+        float fc[4] = { (float)(pica.r[0xE1] & 255), (float)((pica.r[0xE1] >> 8) & 255), (float)((pica.r[0xE1] >> 16) & 255), 0 };
+        glUniform4fv(p->u_noise, 1, nf);
+        glUniform4fv(glGetUniformLocation(p->prog, "nz"), 1, nz);
+        glUniform3fv(p->u_fog, 1, fc);
+        if (gl.tlut_gen != pica.tlut_gen) {
+            glActiveTexture(0x84C5); glBindTexture(0x0DE1, gl.tlut);
+            glTexSubImage2D(0x0DE1, 0, 0, 0, 256, 6, 0x8D94, 0x1405, pica.tlut);
+            gl.tlut_gen = pica.tlut_gen;
+        }
+    }
     if (lit.on) {
         float L[48][4], ga[4] = { 0, 0, 0, 0 };
         memset(L, 0, sizeof L);
