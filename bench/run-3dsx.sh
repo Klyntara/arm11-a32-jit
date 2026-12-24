@@ -18,7 +18,7 @@ for e in $ABS; do ARGS="$ARGS --3dsx $e"; done
 
 echo "== Arnes en la VPS (x86)"
 gcc -O2 -pthread -ffp-contract=off -fno-math-errno -o /tmp/benchjit7_host arm11jit7.c -lm
-/tmp/benchjit7_host $ARGS --no-native || true
+SDDIR=/tmp/arm11sdmc /tmp/benchjit7_host $ARGS --no-native || true
 
 if [ ! -f benchjit7 ]; then echo "Falta benchjit7 (ARM): ejecuta ./build-bench.sh" >&2; exit 1; fi
 echo
@@ -32,4 +32,4 @@ for e in $ABS; do
   TVARGS="$TVARGS --3dsx $DIR/$b"
 done
 echo "== Ejecutando en la TV (arnes y CPU real)"
-tv "'$DIR/benchjit7' $TVARGS"
+tv "SDDIR='$DIR/sdmc' '$DIR/benchjit7' $TVARGS"

@@ -3561,7 +3561,10 @@ static void k_schedule(void) {
     }
 }
 
+enum { SV_SRV = 1, SV_APT, SV_HID, SV_FS, SV_PTM, SV_GSP, SV_OTHER, SV_FILE, SV_DIR };
+static void fs_close_slot(int s);
 static void k_free_obj(int i) {
+    if (kobj[i].type == O_SESSION && (kobj[i].reset == SV_FILE || kobj[i].reset == SV_DIR) && kobj[i].count) fs_close_slot((int)kobj[i].count - 1);
     if (kobj[i].type == O_THREAD) kslot_used[kobj[i].tslot] = 0;
     kobj[i].type = O_FREE;
 }
@@ -3569,11 +3572,10 @@ static void k_free_obj(int i) {
 static void k_zero(u32 a, u32 n) { u8 *p = k_xl(a, n, 1); if (p) memset(p, 0, n); }
 
 /* ---- hito 9: svc y servicios que pide libctru al arrancar ---- */
-static int k_trace;
+static int k_trace, k_slot = -1;
 static u32 klin_commit, kapt_param, kmap_hi;
 static int kapt_resume;
 static void k_wake(int o);
-enum { SV_SRV = 1, SV_APT, SV_HID, SV_FS, SV_PTM, SV_GSP, SV_OTHER };
 
 static int g32(u32 a, u32 *v) { u8 *p = k_xl(a, 4, 0); if (!p) return 0; memcpy(v, p, 4); return 1; }
 static void p32(u32 a, u32 v) { u8 *p = k_xl(a, 4, 1); if (p) memcpy(p, &v, 4); else kerr("el kernel escribe fuera de la memoria guest"); }
@@ -3584,6 +3586,8 @@ static u32 knew(int type, int reset) {
     kobj[o].reset = reset;
     return hdl(o);
 }
+
+#include "fs.h"
 
 static void k_arbitrate(u32 *R) {
     int cur = kcur, a = hidx(R[0]);
@@ -3722,16 +3726,13 @@ static void k_ipc(int svc_id, u32 cb) {
         }
         if (hdr == 0x00110000u || hdr == 0x00120000u) { REPLY((hdr & 0xFFFF0000u) | 0x40u); return; }
     }
-    if (svc_id == SV_FS) {
-        if (hdr == 0x08010002u || hdr == 0x08610042u || hdr == 0x08620040u) { REPLY((hdr & 0xFFFF0000u) | 0x40u); return; }
-        if (hdr == 0x080C00C2u) { REPLY(0x080C00C0u); p32(cb + 8, 1); p32(cb + 12, 0); return; }   /* OpenArchive */
-        if (hdr == 0x080E0080u) { REPLY(0x080E0040u); return; }                                     /* CloseArchive */
-    }
+    if (svc_id == SV_FS && fs_user_ipc(hdr, cb)) return;
+    if ((svc_id == SV_FILE || svc_id == SV_DIR) && k_slot >= 0 && (svc_id == SV_FILE ? fs_file_ipc : fs_dir_ipc)(k_slot, hdr, cb)) return;
 #undef REPLY
     {
-        static const char *nm[] = { "?", "srv:", "APT", "hid", "fs", "ptm", "gsp", "?" };
+        static const char *nm[] = { "?", "srv:", "APT", "hid", "fs", "ptm", "gsp", "?", "archivo", "directorio" };
         char m[96];
-        snprintf(m, sizeof m, "orden IPC sin implementar: %s 0x%08x", nm[svc_id > 7 ? 0 : svc_id], hdr);
+        snprintf(m, sizeof m, "orden IPC sin implementar: %s 0x%08x", nm[svc_id > SV_DIR ? 0 : svc_id], hdr);
         kerr(m);
     }
 }
@@ -3773,6 +3774,7 @@ static int k_svc_ext(u32 n, u32 *R) {
     case 0x32: {                                                              /* SendSyncRequest */
         int o = hidx(R[0]);
         if (o < 0 || kobj[o].type != O_SESSION) { R[0] = R_INVALID_HANDLE; return 1; }
+        k_slot = (int)kobj[o].count - 1;                                      /* archivo o directorio abierto */
         k_ipc(kobj[o].reset, kobj[cur].cpu.tls + 0x80u);
         R[0] = RES_OK;
         return 1;
@@ -3989,11 +3991,14 @@ static u8 *xl_jit(u32 a, u32 size, int wr) {
     return NULL;
 }
 
+#define K_ENV_OFF 0x2000u                        /* tras los 16 bloques TLS, bajo la pila principal */
+#define K_ENV_SZ  0x400u
+static u32 g3_argoff;                            /* 1 si el ejecutable tiene la cabecera _prm de libctru */
 static void k_reset(void) {
     memset(kobj, 0, sizeof kobj);
     memset(kslot_used, 0, sizeof kslot_used);
     kcur = 0; kexit = 0; kfail = 0; ktick = 0; kseq = 0; kwseq = 0; knext_tid = 1; ksvc_n = 0; kunk_n = 0;
-    klog_n = 0; kmsg[0] = 0; klin_commit = 0; kapt_param = 0; pica_reset(); memset(&gsp, 0, sizeof gsp); gsp.event = -1; memset(&hidm, 0, sizeof hidm); hidm.ev[0] = hidm.ev[1] = -1; kmap_hi = MAP_BASE; kapt_resume = -1; k_trace = getenv("KTRACE") != NULL;
+    klog_n = 0; kmsg[0] = 0; fs_reset(); klin_commit = 0; kapt_param = 0; pica_reset(); memset(&gsp, 0, sizeof gsp); gsp.event = -1; memset(&hidm, 0, sizeof hidm); hidm.ev[0] = hidm.ev[1] = -1; kmap_hi = MAP_BASE; kapt_resume = -1; k_trace = getenv("KTRACE") != NULL;
     kheap_lo = GRAM_T; kheap_hi = GRAM_T + g_ram_sz - K_RESERVED; kheap_commit = 0;
     ktls_base = GRAM_T + g_ram_sz - K_RESERVED;
 }
@@ -4007,6 +4012,14 @@ static void k_start_main(u32 entry) {
     x->cpu.R[14] = EXIT_PROC_TRAMP;
     x->cpu.R[15] = entry;
     x->cpu.tls = ktls_base;
+    if (g3_argoff) {                                          /* lista de servicios vacia y argv[0] */
+        u8 *p = k_xl(ktls_base + K_ENV_OFF, K_ENV_SZ, 1);
+        if (p) {
+            memset(p, 0, K_ENV_SZ);
+            wrle32(p + 4, 1);
+            snprintf((char *)p + 8, K_ENV_SZ - 8, "sdmc:%s", fs_self_v);
+        }
+    }
     k_ready(t);
     kcur = t;
 }
@@ -4032,6 +4045,7 @@ static int jit_resume(u32 *imm) {
 
 /* ejecuta el proceso hasta que termina; devuelve 0 si fue bien */
 static int k_run(int jit) {
+    fs_overlay = !jit;
     if (!jit) {
         km.get = ref_get; km.set = ref_set; k_xl = xl_ref;
         if_active = 1;
@@ -4073,7 +4087,7 @@ static int k_run(int jit) {
 static u32 al4k(u32 v) { return (v + 0xFFFu) & ~0xFFFu; }
 static u32 g3_data_lo, g3_data_hi, g3_entry;
 static int load_3dsx(const char *path) {
-    static u8 buf[2u * 1024 * 1024];
+    static u8 buf[4u * 1024 * 1024];               /* codigo y reubicaciones; el RomFS se lee luego con fs: */
     FILE *f = fopen(path, "rb");
     if (!f) { printf("no puedo abrir %s\n", path); return 0; }
     size_t n = fread(buf, 1, sizeof buf, f);
@@ -4121,6 +4135,13 @@ static int load_3dsx(const char *path) {
     wrle32(gcode_mem + (EXIT_THR_TRAMP - GCODE_T), 0xEF000009u);         /* svc 9 */
     gcode_dirty = EXIT_THR_TRAMP + 4 - GCODE_T;
     g3_entry = a[0]; g3_data_lo = a[2]; g3_data_hi = end;
+    fs_setup(path);
+    g3_argoff = sz[0] >= 0x20 && !memcmp(gcode_mem + 4, "_prm", 4);
+    if (g3_argoff) {                                /* como el Homebrew Launcher: __service_ptr y __system_arglist */
+        u32 env = GRAM_T + g_ram_sz - K_RESERVED + K_ENV_OFF;
+        wrle32(gcode_mem + 0x08, env);
+        wrle32(gcode_mem + 0x18, env + 4);
+    }
     return 1;
 }
 
